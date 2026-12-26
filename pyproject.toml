@@ -1,10 +1,10 @@
 [project]
 name = "treestyles"
-version = "1.1.0"
+version = "1.1.1"
 description = "Highly Efficient Branching Styles Node & JSON Creator for ComfyUI."
 license = { text = "MIT License" }
 requires-python = ">=3.9"
-dependencies = []
+dependencies = ["tomli>=2.0; python_version < '3.11'"]
 classifiers = [
     "Operating System :: OS Independent",
 ]
