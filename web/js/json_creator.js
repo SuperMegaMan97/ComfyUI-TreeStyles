@@ -34,6 +34,10 @@ const CSS = `
     min-width: 0;
 }
 .tsc-item { min-width: 0; }
+@supports (field-sizing: content) {
+    .tsc-line, .tsc-tags { content-visibility: auto; contain-intrinsic-size: auto 32px; }
+    .tsc-root .tsc-tags textarea { field-sizing: content; }
+}
 .tsc-line { display: flex; gap: 5px; align-items: flex-start; min-width: 180px; }
 .tsc-root input, .tsc-root textarea {
     display: block; min-width: 0; width: 100%; padding: 6px 8px;
@@ -62,6 +66,10 @@ const CSS = `
 .tsc-tags textarea { min-height: 29px; max-height: none; resize: none; overflow: hidden; overflow-wrap: anywhere; white-space: pre-wrap; }
 .tsc-positive { border-left: 2px solid #78aa90 !important; }
 .tsc-negative { border-left: 2px solid #c47e7e !important; }
+.tsc-negative-wrap { display: flex; gap: 4px; align-items: flex-start; min-width: 0; }
+.tsc-negative-wrap textarea { flex: 1; }
+.tsc-index { flex: 0 0 23px; height: 29px; padding: 0; font-style: italic; color: #9ba3b9; }
+.tsc-index[aria-pressed="true"] { background: #3d6cb9; border-color: #79a7f2; color: #fff; }
 .tsc-footer { display: flex; flex-direction: column; gap: 5px; border-top: 1px solid #353542; padding-top: 8px; }
 .tsc-file-row { display: flex; align-items: center; gap: 7px; }
 .tsc-file-row label { flex: 0 0 auto; font-weight: 600; }
@@ -86,15 +94,23 @@ function make(tag, cls, text) {
     return el;
 }
 
-function fitTagField(field) {
-    if (!field.clientWidth) return;
-    field.style.height = "auto";
-    const border = field.offsetHeight - field.clientHeight;
-    field.style.height = `${Math.ceil(field.scrollHeight + border)}px`;
+// Native content sizing avoids synchronous DOM measurements in modern browsers.
+const nativeTagSizing = globalThis.CSS?.supports?.("field-sizing", "content") === true;
+function fitTagFields(fields) {
+    const visible = [...fields].filter(field => field.clientWidth);
+    // Batch all writes, then measurements, then final writes. Avoid one forced
+    // browser layout per textarea, especially when loading a large stylesheet.
+    for (const field of visible) field.style.height = "auto";
+    const heights = visible.map(field => Math.ceil(field.scrollHeight + field.offsetHeight - field.clientHeight));
+    visible.forEach((field, i) => { field.style.height = `${heights[i]}px`; });
+}
+
+function hasReference(positive, negative) {
+    return /(?:^|[^\\])(?:\\\\)*__[\p{L}\p{N}_ /.-]+?__/u.test(positive + "\n" + negative);
 }
 
 function blank() {
-    return {name: "", positive: "", negative: "", children: []};
+    return {name: "", positive: "", negative: "", indexible: false, children: []};
 }
 
 function hasContent(row) {
@@ -103,10 +119,14 @@ function hasContent(row) {
 }
 
 function cleanRows(rows) {
-    return rows.filter(hasContent).map(row => ({
-        name: row.name, positive: row.positive, negative: row.negative,
-        children: cleanRows(row.children),
-    }));
+    const result = [];
+    for (const {name, positive, negative, indexible, children} of rows) {
+        const cleaned = cleanRows(children);
+        if (name.trim() || positive.trim() || negative.trim() || cleaned.length) {
+            result.push({name, positive, negative, indexible: indexible === true && hasReference(positive, negative), children: cleaned});
+        }
+    }
+    return result;
 }
 
 function restoreRows(value, depth = 0) {
@@ -115,7 +135,7 @@ function restoreRows(value, depth = 0) {
         const children = restoreRows(row.children, depth + 1);
         const negative = typeof row.negative === "string" ? row.negative : "";
         if (typeof row.name === "string") {
-            return {name: row.name, positive: typeof row.positive === "string" ? row.positive : "", negative, children};
+            return {name: row.name, positive: typeof row.positive === "string" ? row.positive : "", negative, indexible: row.indexible === true, children};
         }
         const text = typeof row.text === "string" ? row.text.trim() : "";
         const label = typeof row.label === "string" ? row.label.trim() : "";
@@ -133,7 +153,7 @@ function restoreRows(value, depth = 0) {
         return {
             name: label || derived.charAt(0).toUpperCase() + derived.slice(1),
             positive: group ? "" : text,
-            negative, children,
+            negative, indexible: row.indexible === true, children,
         };
     });
 }
@@ -153,7 +173,7 @@ function rowsFromTree(tree, depth = 0) {
         if (typeof positive !== "string" || typeof negative !== "string") {
             throw new Error(`Invalid tags for "${name}".`);
         }
-        return {name, positive, negative, children: rowsFromTree(entry.children ?? {}, depth + 1)};
+        return {name, positive, negative, indexible: entry.indexible === true, children: rowsFromTree(entry.children ?? {}, depth + 1)};
     });
 }
 
@@ -200,6 +220,19 @@ app.registerExtension({
             hideWidget(fileWidget);
             let rows = [];
             let loadRequest = 0;
+            let stateDirty = true;
+            let cachedRows = [];
+            let cachedState = "[]";
+            let syncTimer = null;
+            function snapshot() {
+                if (stateDirty) {
+                    cachedRows = cleanRows(rows);
+                    cachedState = JSON.stringify(cachedRows);
+                    stateDirty = false;
+                }
+                return cachedState;
+            }
+            stateWidget.serializeValue = snapshot;
 
             const root = make("div", "tsc-root");
             const header = make("div", "tsc-header");
@@ -220,7 +253,7 @@ app.registerExtension({
             const treeHost = make("div", "tsc-level");
             const loadPanel = make("div", "tsc-load-panel");
             loadPanel.hidden = true;
-            const loadLabel = make("strong", "", "JSON files in the node directory");
+            const loadLabel = make("strong", "", "JSON files in the Styles directory");
             const loadFiles = make("div", "tsc-load-files");
             const browseButton = make("button", "tsc-button tsc-browse", "Browse local files…");
             browseButton.type = "button";
@@ -230,27 +263,36 @@ app.registerExtension({
             const fileRow = make("div", "tsc-file-row");
             const fileLabel = make("label", "", "Filename");
             const fileInput = make("input");
+            fileWidget.serializeValue = () => fileInput.value;
             fileInput.type = "text";
             fileInput.placeholder = "styles.json";
             fileInput.setAttribute("aria-label", "Filename");
             fileRow.append(fileLabel, fileInput);
-            const hint = make("div", "tsc-hint", "Queue to save in the node pack. Same filename replaces the file.");
+            const hint = make("div", "tsc-hint", "Queue to save in the Styles directory. Same filename replaces the file.");
             const status = make("div", "tsc-status", "No entries · nothing to save.");
             status.setAttribute("role", "status");
             footer.append(fileRow, hint, status);
             root.append(header, scroll, footer);
 
             let fitFrame = null;
-            function scheduleTagFit() {
+            let fitAll = false;
+            const pendingFields = new Set();
+            function scheduleTagFit(fields) {
+                if (nativeTagSizing) return;
+                if (fields) fields.forEach(field => pendingFields.add(field));
+                else fitAll = true;
                 if (fitFrame !== null) return;
                 fitFrame = requestAnimationFrame(() => {
                     fitFrame = null;
-                    treeHost.querySelectorAll("textarea").forEach(fitTagField);
+                    const targets = fitAll ? treeHost.querySelectorAll("textarea") : pendingFields;
+                    fitTagFields(targets);
+                    pendingFields.clear();
+                    fitAll = false;
                 });
             }
 
             let previousWidth = -1;
-            const resizeObserver = typeof ResizeObserver === "function"
+            const resizeObserver = !nativeTagSizing && typeof ResizeObserver === "function"
                 ? new ResizeObserver(() => {
                     const width = treeHost.clientWidth;
                     if (width !== previousWidth) {
@@ -270,12 +312,15 @@ app.registerExtension({
                 status.textContent = message;
             };
 
-            function sync(edited = true) {
-                const saved = cleanRows(rows);
-                stateWidget.value = JSON.stringify(saved);
-                fileWidget.value = fileInput.value;
-                const { count, error } = checkRows(saved);
-                countLabel.textContent = `${count} ${count === 1 ? "entry" : "entries"}`;
+            function flushSync(edited = true) {
+                if (syncTimer !== null) clearTimeout(syncTimer);
+                syncTimer = null;
+                const state = snapshot();
+                if (stateWidget.value !== state) stateWidget.value = state;
+                if (fileWidget.value !== fileInput.value) fileWidget.value = fileInput.value;
+                const { count, error } = checkRows(cachedRows);
+                const label = `${count} ${count === 1 ? "entry" : "entries"}`;
+                if (countLabel.textContent !== label) countLabel.textContent = label;
                 if (error) showStatus(error, "error");
                 else if (!count) showStatus("No entries · nothing to save.");
                 else if (!fileInput.value.trim()) showStatus("Enter a filename.", "error");
@@ -283,6 +328,33 @@ app.registerExtension({
                 else showStatus("Queue workflow to save.");
                 node.setDirtyCanvas?.(true, true);
             }
+
+            function sync(edited = true, immediate = false) {
+                stateDirty = true;
+                if (syncTimer !== null) clearTimeout(syncTimer);
+                if (immediate) flushSync(edited);
+                else syncTimer = setTimeout(() => flushSync(edited), 120);
+            }
+
+            // Serialize the live model even if typing is still in progress.
+            const beforeQueued = stateWidget.beforeQueued;
+            stateWidget.beforeQueued = function () {
+                if (syncTimer !== null || stateDirty) flushSync();
+                return beforeQueued?.apply(this, arguments);
+            };
+            const previousSerialize = node.onSerialize;
+            node.onSerialize = function (info) {
+                if (syncTimer !== null || stateDirty) flushSync();
+                const result = previousSerialize?.apply(this, arguments);
+                if (Array.isArray(info?.widgets_values)) {
+                    const widgets = node.widgets.filter(w => w.serialize !== false);
+                    for (const [widget, value] of [[stateWidget, snapshot()], [fileWidget, fileInput.value]]) {
+                        const i = widgets.indexOf(widget);
+                        if (i >= 0) info.widgets_values[i] = value;
+                    }
+                }
+                return result;
+            };
 
             function renderLevel(list, mount, depth, parentRow = null) {
                 const placeholder = () => parentRow
@@ -292,12 +364,13 @@ app.registerExtension({
                 const controls = new Map();
 
                 function updateOrderButtons() {
-                    for (const [row, control] of controls) {
-                        const index = list.indexOf(row);
+                    list.forEach((row, index) => {
+                        const control = controls.get(row);
+                        if (!control) return;
                         control.order.hidden = !row.name.trim();
-                        control.up.disabled = index <= 0 || !list[index - 1]?.name.trim();
-                        control.down.disabled = index < 0 || !list[index + 1]?.name.trim();
-                    }
+                        control.up.disabled = index === 0 || !list[index - 1]?.name.trim();
+                        control.down.disabled = !list[index + 1]?.name.trim();
+                    });
                 }
 
                 function move(row, offset) {
@@ -305,12 +378,15 @@ app.registerExtension({
                     const target = index + offset;
                     if (index < 0 || !row.name.trim() || !list[target]?.name.trim()) return;
                     [list[index], list[target]] = [list[target], list[index]];
-                    for (const entry of list) mount.append(controls.get(entry).item);
+                    const current = controls.get(row).item;
+                    const other = controls.get(list[index]).item;
+                    if (offset < 0) mount.insertBefore(current, other);
+                    else mount.insertBefore(other, current);
                     updateOrderButtons();
                     sync();
                 }
 
-                const appendRow = row => {
+                const appendRow = (row, destination = mount) => {
                     const item = make("div", "tsc-item");
                     const line = make("div", "tsc-line");
                     const input = make("input", "tsc-text");
@@ -343,17 +419,36 @@ app.registerExtension({
                     negative.placeholder = "-Tags (optional)";
                     negative.setAttribute("aria-label", "Negative tags");
                     negative.value = row.negative;
-                    tags.append(positive, negative);
+                    const negativeWrap = make("div", "tsc-negative-wrap");
+                    const indexButton = make("button", "tsc-button tsc-index", "i");
+                    indexButton.type = "button";
+                    indexButton.title = "Indexible Wildcard";
+                    indexButton.setAttribute("aria-label", "Indexible Wildcard");
+                    function refreshIndex() {
+                        indexButton.hidden = !hasReference(row.positive, row.negative);
+                        if (indexButton.hidden) row.indexible = false;
+                        indexButton.setAttribute("aria-pressed", String(row.indexible === true));
+                    }
+                    indexButton.addEventListener("click", () => {
+                        row.indexible = !row.indexible;
+                        refreshIndex();
+                        sync();
+                    });
+                    negativeWrap.append(negative, indexButton);
+                    tags.append(positive, negativeWrap);
+                    refreshIndex();
 
                     const childHost = make("div", "tsc-children tsc-level");
                     item.append(line, tags, childHost);
-                    mount.append(item);
+                    destination.append(item);
                     let childrenMounted = false;
                     let refreshChildPlaceholders;
                     let activated = hasContent(row);
 
                     function updateRow() {
+                        const wasActive = activated;
                         if (row.name.trim()) activated = true;
+                        if (activated && !wasActive) scheduleTagFit([positive, negative]);
                         item.classList.toggle("tsc-empty", !activated);
                         tags.hidden = !activated;
                         childHost.hidden = (!activated || depth >= 63) && !row.children.some(hasContent);
@@ -362,7 +457,6 @@ app.registerExtension({
                             refreshChildPlaceholders = renderLevel(row.children, childHost, depth + 1, row);
                         }
                         refreshChildPlaceholders?.();
-                        scheduleTagFit();
                     }
 
                     function ensureSibling() {
@@ -370,25 +464,30 @@ app.registerExtension({
                             const next = blank();
                             list.push(next);
                             appendRow(next);
+                            return true;
                         }
+                        return false;
                     }
 
                     input.addEventListener("input", () => {
+                        const wasNamed = Boolean(row.name.trim());
                         row.name = input.value;
                         updateRow();
-                        ensureSibling();
-                        updateOrderButtons();
+                        const added = ensureSibling();
+                        if (added || wasNamed !== Boolean(row.name.trim())) updateOrderButtons();
                         sync();
                     });
 
                     positive.addEventListener("input", () => {
                         row.positive = positive.value;
-                        fitTagField(positive);
+                        refreshIndex();
+                        scheduleTagFit([positive, negative]);
                         sync();
                     });
                     negative.addEventListener("input", () => {
                         row.negative = negative.value;
-                        fitTagField(negative);
+                        refreshIndex();
+                        scheduleTagFit([positive, negative]);
                         sync();
                     });
 
@@ -405,8 +504,11 @@ app.registerExtension({
                     });
 
                     updateRow();
+                    if (activated) scheduleTagFit([positive, negative]);
                 };
-                for (const row of list) appendRow(row);
+                const fragment = document.createDocumentFragment();
+                for (const row of list) appendRow(row, fragment);
+                mount.append(fragment);
                 updateOrderButtons();
                 return () => {
                     for (const control of controls.values()) control.input.placeholder = placeholder();
@@ -424,7 +526,7 @@ app.registerExtension({
                 fileInput.value = typeof fileWidget.value === "string" ? fileWidget.value : "styles.json";
                 treeHost.replaceChildren();
                 renderLevel(rows, treeHost, 0);
-                sync(false);
+                sync(false, true);
             }
 
             function setLoadPanel(open) {
@@ -447,7 +549,7 @@ app.registerExtension({
                 renderLevel(rows, treeHost, 0);
                 setLoadPanel(false);
                 scroll.scrollTop = 0;
-                sync();
+                sync(true, true);
                 showStatus(`Loaded · ${filename}`, "success");
             }
 
@@ -456,7 +558,7 @@ app.registerExtension({
                 showStatus(`Loading · ${filename}`);
                 try {
                     const response = await api.fetchApi(
-                        `/tree_styles/data?file=${encodeURIComponent(filename)}`
+                        `/tree_styles/data?scope=styles&file=${encodeURIComponent(filename)}`
                     );
                     if (!response.ok) throw new Error(`HTTP ${response.status}`);
                     const data = await response.json();
@@ -476,7 +578,7 @@ app.registerExtension({
                 setLoadPanel(true);
                 loadFiles.textContent = "Loading files…";
                 try {
-                    const response = await api.fetchApi("/tree_styles/files");
+                    const response = await api.fetchApi("/tree_styles/files?scope=styles");
                     if (!response.ok) throw new Error(`HTTP ${response.status}`);
                     const {files} = await response.json();
                     if (request !== loadRequest) return;
@@ -535,9 +637,13 @@ app.registerExtension({
 
             const previousRemoved = node.onRemoved;
             node.onRemoved = function () {
+                loadRequest++;
                 resizeObserver?.disconnect();
+                if (syncTimer !== null) clearTimeout(syncTimer);
+                syncTimer = null;
                 if (fitFrame !== null) cancelAnimationFrame(fitFrame);
                 fitFrame = null;
+                pendingFields.clear();
                 return previousRemoved?.apply(this, arguments);
             };
 

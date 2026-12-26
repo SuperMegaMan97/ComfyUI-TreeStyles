@@ -1,0 +1,12 @@
+# Example wildcard pools for Tree Styles.
+# Refer to a pool with __examples/poses/standing__ or __poses/standing__.
+# Indexible styles can use __examples/poses__ to choose its immediate branch.
+
+[Poses]
+Standing = ["standing", "hand on hip", "arms crossed", "hands behind back"]
+Sitting = ["sitting", "crossed legs", "sitting on chair", "sitting on ground"]
+Action = ["running", "jumping", "walking", "stretching"]
+
+[Camera_Angles]
+Framing = ["close-up", "upper body", "cowboy shot", "full body"]
+Perspective = ["from above", "from below", "from side", "from behind", "dutch angle"]

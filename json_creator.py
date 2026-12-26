@@ -4,9 +4,12 @@ import json
 import os
 import re
 import tempfile
+
+from .wildcards import REFERENCE_OR_ESCAPE
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
+STYLES_DIR = BASE_DIR / "Styles"
 GROUP_NAMES = {
     "outfit", "outfits", "clothes", "clothing", "fit", "top", "tops",
     "bottom", "bottoms", "lower", "upper", "legs", "legwear", "shoes",
@@ -87,6 +90,8 @@ def build_tree(rows: object, parent: tuple[str, ...] = (), depth: int = 0) -> di
             "negative": normalize_parentheses(negative),
             "children": build_tree(children, (*parent, name), depth + 1),
         }
+        if any(m.group(1) is not None for m in REFERENCE_OR_ESCAPE.finditer(positive + "\n" + negative)):
+            result[name]["indexible"] = row.get("indexible") is True
     return result
 
 
@@ -136,14 +141,15 @@ class TreeStylesCreator:
 
         name = safe_filename(filename)
 
-        target = BASE_DIR / name
-        if target.is_symlink() or target.resolve().parent != BASE_DIR.resolve():
-            raise ValueError("The save destination must be inside Tree_Styles.")
+        STYLES_DIR.mkdir(parents=True, exist_ok=True)
+        target = STYLES_DIR / name
+        if target.is_symlink() or target.resolve().parent != STYLES_DIR.resolve():
+            raise ValueError("The save destination must be inside Styles.")
 
         temp_path = None
         try:
             with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=BASE_DIR,
+                mode="w", encoding="utf-8", dir=STYLES_DIR,
                 prefix=".tree_styles_", suffix=".tmp", delete=False
             ) as f:
                 temp_path = Path(f.name)
