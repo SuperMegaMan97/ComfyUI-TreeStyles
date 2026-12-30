@@ -11,15 +11,16 @@ from .nodes import (
 )
 
 WEB_DIRECTORY = "./web"
+routes = PromptServer.instance.routes
 
 
-@PromptServer.instance.routes.get("/tree_styles/files")
+@routes.get("/tree_styles/files")
 async def get_files(request):
     include_legacy = request.query.get("scope") != "styles"
     return web.json_response({"files": list_json_files(include_legacy=include_legacy)})
 
 
-@PromptServer.instance.routes.get("/tree_styles/data")
+@routes.get("/tree_styles/data")
 async def get_data(request):
     filename = request.query.get("file", "example.json")
     include_legacy = request.query.get("scope") != "styles"
@@ -31,7 +32,7 @@ async def get_data(request):
         raise web.HTTPBadRequest(text="Could not read style JSON.")
 
 
-@PromptServer.instance.routes.post("/tree_styles/preview")
+@routes.post("/tree_styles/preview")
 async def get_preview(request):
     try:
         data = await request.json()

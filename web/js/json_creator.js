@@ -89,6 +89,7 @@ function injectCSS() {
 
 function make(tag, cls, text) {
     const el = document.createElement(tag);
+    if (tag === "button") el.type = "button";
     if (cls) el.className = cls;
     if (text !== undefined) el.textContent = text;
     return el;
@@ -221,12 +222,13 @@ app.registerExtension({
             let rows = [];
             let loadRequest = 0;
             let stateDirty = true;
-            let cachedRows = [];
+            let validation;
             let cachedState = "[]";
             let syncTimer = null;
             function snapshot() {
                 if (stateDirty) {
-                    cachedRows = cleanRows(rows);
+                    const cachedRows = cleanRows(rows);
+                    validation = checkRows(cachedRows);
                     cachedState = JSON.stringify(cachedRows);
                     stateDirty = false;
                 }
@@ -240,7 +242,6 @@ app.registerExtension({
             const countLabel = make("span", "tsc-count", "0 entries");
             const headerActions = make("div", "tsc-header-actions");
             const loadButton = make("button", "tsc-button", "Load JSON");
-            loadButton.type = "button";
             loadButton.setAttribute("aria-expanded", "false");
             const loadInput = make("input");
             loadInput.type = "file";
@@ -256,7 +257,6 @@ app.registerExtension({
             const loadLabel = make("strong", "", "JSON files in the Styles directory");
             const loadFiles = make("div", "tsc-load-files");
             const browseButton = make("button", "tsc-button tsc-browse", "Browse local files…");
-            browseButton.type = "button";
             loadPanel.append(loadLabel, loadFiles, browseButton);
             scroll.append(treeHost, loadPanel);
             const footer = make("div", "tsc-footer");
@@ -318,7 +318,7 @@ app.registerExtension({
                 const state = snapshot();
                 if (stateWidget.value !== state) stateWidget.value = state;
                 if (fileWidget.value !== fileInput.value) fileWidget.value = fileInput.value;
-                const { count, error } = checkRows(cachedRows);
+                const { count, error } = validation;
                 const label = `${count} ${count === 1 ? "entry" : "entries"}`;
                 if (countLabel.textContent !== label) countLabel.textContent = label;
                 if (error) showStatus(error, "error");
@@ -329,8 +329,8 @@ app.registerExtension({
                 node.setDirtyCanvas?.(true, true);
             }
 
-            function sync(edited = true, immediate = false) {
-                stateDirty = true;
+            function sync({edited = true, immediate = false, rowsChanged = true} = {}) {
+                if (rowsChanged) stateDirty = true;
                 if (syncTimer !== null) clearTimeout(syncTimer);
                 if (immediate) flushSync(edited);
                 else syncTimer = setTimeout(() => flushSync(edited), 120);
@@ -395,33 +395,38 @@ app.registerExtension({
                     input.setAttribute("aria-label", depth === 0 ? "Root entry" : "Child entry");
                     input.value = row.name;
                     const order = make("div", "tsc-order");
-                    const up = make("button", "tsc-button", "↑");
-                    const down = make("button", "tsc-button", "↓");
-                    up.type = down.type = "button";
-                    up.title = "Move up";
-                    down.title = "Move down";
-                    up.setAttribute("aria-label", "Move category up");
-                    down.setAttribute("aria-label", "Move category down");
-                    up.addEventListener("click", () => move(row, -1));
-                    down.addEventListener("click", () => move(row, 1));
+                    function moveButton(direction, arrow, offset) {
+                        const button = make("button", "tsc-button", arrow);
+                        button.title = "Move " + direction;
+                        button.setAttribute("aria-label", "Move category " + direction);
+                        button.addEventListener("click", () => move(row, offset));
+                        return button;
+                    }
+                    const up = moveButton("up", "↑", -1);
+                    const down = moveButton("down", "↓", 1);
                     order.append(up, down);
                     line.append(input, order);
                     controls.set(row, {item, input, order, up, down});
 
                     const tags = make("div", "tsc-tags");
-                    const positive = make("textarea", "tsc-positive");
-                    positive.rows = 1;
-                    positive.placeholder = "+Tags (optional)";
-                    positive.setAttribute("aria-label", "Positive tags");
-                    positive.value = row.positive;
-                    const negative = make("textarea", "tsc-negative");
-                    negative.rows = 1;
-                    negative.placeholder = "-Tags (optional)";
-                    negative.setAttribute("aria-label", "Negative tags");
-                    negative.value = row.negative;
+                    function tagField(key, sign, label) {
+                        const field = make("textarea", "tsc-" + key);
+                        field.rows = 1;
+                        field.placeholder = sign + "Tags (optional)";
+                        field.setAttribute("aria-label", label);
+                        field.value = row[key];
+                        field.addEventListener("input", () => {
+                            row[key] = field.value;
+                            refreshIndex();
+                            scheduleTagFit([positive, negative]);
+                            sync();
+                        });
+                        return field;
+                    }
+                    const positive = tagField("positive", "+", "Positive tags");
+                    const negative = tagField("negative", "-", "Negative tags");
                     const negativeWrap = make("div", "tsc-negative-wrap");
                     const indexButton = make("button", "tsc-button tsc-index", "i");
-                    indexButton.type = "button";
                     indexButton.title = "Indexible Wildcard";
                     indexButton.setAttribute("aria-label", "Indexible Wildcard");
                     function refreshIndex() {
@@ -478,19 +483,6 @@ app.registerExtension({
                         sync();
                     });
 
-                    positive.addEventListener("input", () => {
-                        row.positive = positive.value;
-                        refreshIndex();
-                        scheduleTagFit([positive, negative]);
-                        sync();
-                    });
-                    negative.addEventListener("input", () => {
-                        row.negative = negative.value;
-                        refreshIndex();
-                        scheduleTagFit([positive, negative]);
-                        sync();
-                    });
-
                     input.addEventListener("blur", () => {
                         if (row.name.trim()) return;
                         if (!activated && list[list.length - 1] === row) return;
@@ -526,7 +518,7 @@ app.registerExtension({
                 fileInput.value = typeof fileWidget.value === "string" ? fileWidget.value : "styles.json";
                 treeHost.replaceChildren();
                 renderLevel(rows, treeHost, 0);
-                sync(false, true);
+                sync({edited: false, immediate: true});
             }
 
             function setLoadPanel(open) {
@@ -549,7 +541,7 @@ app.registerExtension({
                 renderLevel(rows, treeHost, 0);
                 setLoadPanel(false);
                 scroll.scrollTop = 0;
-                sync(true, true);
+                sync({immediate: true});
                 showStatus(`Loaded · ${filename}`, "success");
             }
 
@@ -587,7 +579,6 @@ app.registerExtension({
                     for (const name of files) {
                         if (typeof name !== "string" || !name.toLowerCase().endsWith(".json")) continue;
                         const button = make("button", "tsc-button", name);
-                        button.type = "button";
                         button.addEventListener("click", () => loadFromDirectory(name));
                         loadFiles.append(button);
                     }
@@ -615,7 +606,7 @@ app.registerExtension({
                 }
             });
 
-            fileInput.addEventListener("input", () => sync());
+            fileInput.addEventListener("input", () => sync({rowsChanged: false}));
             const widget = node.addDOMWidget("json_creator_ui", "custom", root, {
                 serialize: false, hideOnZoom: false, hideInPanel: true,
                 getMinHeight: () => 245, getHeight: () => "100%",

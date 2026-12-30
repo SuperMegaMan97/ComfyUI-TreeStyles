@@ -115,8 +115,10 @@ function injectStyles() {
     document.head.appendChild(style);
 }
 
-function pathKey(path) {
-    return JSON.stringify(path);
+function div(className) {
+    const element = document.createElement("div");
+    element.className = className;
+    return element;
 }
 
 const PREVIEW_PROPERTY = "treeStylesPreviewRatio";
@@ -142,12 +144,13 @@ app.registerExtension({
             const result = onNodeCreated?.apply(this, arguments);
             const node = this;
             removeSelectionSocket(node);
-            const fileWidget = node.widgets?.find(w => w.name === "style_file");
-            const hiddenWidget = node.widgets?.find(w => w.name === "selected_paths");
-            const seedWidget = node.widgets?.find(w => w.name === "seed");
-            const indexWidget = node.widgets?.find(w => w.name === "wildcard_index");
+            const findWidget = name => node.widgets?.find(w => w.name === name);
+            const fileWidget = findWidget("style_file");
+            const hiddenWidget = findWidget("selected_paths");
+            const seedWidget = findWidget("seed");
+            const indexWidget = findWidget("wildcard_index");
             const seedControl = seedWidget?.linkedWidgets?.find(w => w.name === "control_after_generate")
-                ?? node.widgets?.find(w => w.name === "control_after_generate");
+                ?? findWidget("control_after_generate");
             const indexComputeSize = indexWidget?.computeSize;
             const indexHiddenDefault = indexWidget?.hidden;
             const indexOptionHiddenDefault = indexWidget?.options?.hidden;
@@ -160,19 +163,16 @@ app.registerExtension({
                 seedControl.computeSize = () => [0, -4];
             }
             enforceRandomSeed();
-            if (seedWidget && !linkedSeedInput()) seedWidget.value = Math.floor(Math.random() * (MAX_SEED + 1));
-            function linkedSeedInput() {
-                return node.inputs?.some(input => input.name === "seed" && input.link != null);
-            }
+            if (seedWidget && !connected("seed")) seedWidget.value = Math.floor(Math.random() * (MAX_SEED + 1));
             if (seedControl) {
                 const before = seedControl.beforeQueued;
                 seedControl.beforeQueued = function () {
                     enforceRandomSeed();
-                    if (!linkedSeedInput()) return before?.apply(this, arguments);
+                    if (!connected("seed")) return before?.apply(this, arguments);
                 };
                 const after = seedControl.afterQueued;
                 seedControl.afterQueued = function () {
-                    if (!linkedSeedInput()) {
+                    if (!connected("seed")) {
                         const result = after?.apply(this, arguments);
                         queueMicrotask(() => requestPreview());
                         return result;
@@ -197,25 +197,21 @@ app.registerExtension({
             let treeData = {};
             let activeFile = fileWidget.value || "example.json";
             let loadRequest = 0;
-            let previewRequest = 0;
             let previewController = null;
             let previewKey = null;
             let observedSeed = null;
-            let linkedSeed = null;
-            let linkedIndex = null;
             let observedIndex = null;
-            let indexVisible = false;
             let configuring = false;
             let removed = false;
-            let prefixes = {"+Prompt": null, "-Prompt": null};
-            const selectedSet = new Set();
+            const linkFields = {"+Prompt": "positive_input", "-Prompt": "negative_input",
+                                seed: "seed", wildcard_index: "wildcard_index"};
+            let linked = {};
+            const selected = new Map();
+            let selection = "[]";
 
-            const container = document.createElement("div");
-            container.className = "ts-root";
-            const treeHost = document.createElement("div");
-            treeHost.className = "ts-tree-host";
-            const divider = document.createElement("div");
-            divider.className = "ts-preview-divider";
+            const container = div("ts-root");
+            const treeHost = div("ts-tree-host");
+            const divider = div("ts-preview-divider");
             divider.title = "Drag to resize prompt preview";
             divider.tabIndex = 0;
             divider.setAttribute("role", "separator");
@@ -223,8 +219,7 @@ app.registerExtension({
             divider.setAttribute("aria-orientation", "horizontal");
             divider.setAttribute("aria-valuemin", "10");
             divider.setAttribute("aria-valuemax", "50");
-            const preview = document.createElement("div");
-            preview.className = "ts-preview";
+            const preview = div("ts-preview");
             container.append(treeHost, divider, preview);
             for (const area of [treeHost, preview]) {
                 area.addEventListener("wheel", event => event.stopPropagation(), {passive:true});
@@ -279,81 +274,78 @@ app.registerExtension({
                 return node.inputs?.some(input => input.name === name && input.link != null);
             }
 
-            function currentSeed() {
-                const n = Number(connected("seed") && linkedSeed !== null ? linkedSeed : seedWidget?.value ?? 0);
-                return Number.isFinite(n) ? Math.max(0, Math.min(MAX_SEED, Math.trunc(n))) : 0;
+            function numericValue(widget, fallback) {
+                const upstream = widget && connected(widget.name) ? linked[widget.name] : null;
+                const value = Number(upstream ?? widget?.value ?? fallback);
+                return Number.isFinite(value) ? Math.max(fallback, Math.min(MAX_SEED, Math.trunc(value))) : fallback;
             }
 
-            function currentIndex() {
-                const n = Number(connected("wildcard_index") && linkedIndex !== null ? linkedIndex : indexWidget?.value ?? -1);
-                return Number.isFinite(n) ? Math.max(-1, Math.min(MAX_SEED, Math.trunc(n))) : -1;
-            }
+            const currentSeed = () => numericValue(seedWidget, 0);
+            const currentIndex = () => numericValue(indexWidget, -1);
 
             function updateIndexVisibility() {
                 if (!indexWidget) return;
                 const slot = node.inputs?.find(input => input.name === "wildcard_index");
                 if (slot) slot.label = "Wildcard Index";
-                const visible = [...selectedSet].some(key => {
+                const visible = [...selected.values()].some(path => {
                     let branch = treeData;
                     let entry;
-                    for (const part of JSON.parse(key)) {
+                    for (const part of path) {
                         if (!branch || !Object.prototype.hasOwnProperty.call(branch, part)) return false;
                         entry = branch[part];
                         branch = entry?.children;
                     }
                     return entry?.indexible === true;
                 });
-                if (visible === indexVisible && indexWidget.hidden === !visible) return;
-                indexVisible = visible;
+                const hidden = visible ? indexHiddenDefault : true;
+                const optionHidden = visible ? indexOptionHiddenDefault : true;
+                if (indexWidget.hidden === hidden && indexWidget.options.hidden === optionHidden) return;
                 // Never delete/reorder a widget or its matching socket.
-                indexWidget.hidden = visible ? indexHiddenDefault : true;
-                indexWidget.options.hidden = visible ? indexOptionHiddenDefault : true;
+                indexWidget.hidden = hidden;
+                indexWidget.options.hidden = optionHidden;
                 indexWidget.computeSize = visible ? indexComputeSize : () => [0, -4];
                 node.setDirtyCanvas?.(true, true);
             }
             updateIndexVisibility();
 
-            // Explicitly serialize the current selection, not a potentially stale
-            // hidden widget value maintained by a different frontend version.
-            const selectionValue = () => JSON.stringify([...selectedSet].map(key => JSON.parse(key)));
-            hiddenWidget.serializeValue = () => selectionValue();
+            hiddenWidget.serializeValue = () => selection;
             const beforeQueued = hiddenWidget.beforeQueued;
             hiddenWidget.beforeQueued = function () {
                 const result = beforeQueued?.apply(this, arguments);
-                syncSelection(false);
+                hiddenWidget.value = selection;
                 return result;
             };
             // Also write the current state into saved workflow metadata.
             const onSerialize = node.onSerialize;
             node.onSerialize = function (info) {
-                syncSelection(false);
+                hiddenWidget.value = selection;
                 const result = onSerialize?.apply(this, arguments);
                 const index = node.widgets.filter(w => w.serialize !== false).indexOf(hiddenWidget);
                 if (Array.isArray(info?.widgets_values) && index >= 0) {
-                    info.widgets_values[index] = selectionValue();
+                    info.widgets_values[index] = selection;
                 }
                 return result;
             };
 
             function syncSelection(notify = true) {
-                const value = selectionValue();
-                hiddenWidget.value = value;
+                selection = JSON.stringify([...selected.values()]);
+                hiddenWidget.value = selection;
                 if (notify) {
-                    hiddenWidget.callback?.(value, app.canvas, node);
+                    hiddenWidget.callback?.(selection, app.canvas, node);
                     (node.graph || app.graph)?.change?.();
                     node.setDirtyCanvas?.(true, true);
                 }
             }
 
             function restoreSelection(value = hiddenWidget.value) {
-                selectedSet.clear();
+                selected.clear();
                 try {
                     const paths = JSON.parse(value || "[]");
                     if (Array.isArray(paths)) {
                         for (const path of paths) {
                             if (Array.isArray(path) && path.length && path.every(x => typeof x === "string")) {
                                 // Older/API workflows may store only the leaf path.
-                                for (let i = 1; i <= path.length; i++) selectedSet.add(pathKey(path.slice(0, i)));
+                                for (let i = 1; i <= path.length; i++) selectPath(path.slice(0, i));
                             }
                         }
                     }
@@ -361,26 +353,27 @@ app.registerExtension({
                 syncSelection(false);
             }
 
-            function removeDescendants(path) {
-                const key = pathKey(path);
+            function selectPath(path) {
+                selected.set(JSON.stringify(path), path);
+            }
+
+            function removeDescendants(key) {
                 const prefix = key.slice(0, -1) + ",";
-                for (const entry of selectedSet) {
-                    if (entry === key || entry.startsWith(prefix)) selectedSet.delete(entry);
+                for (const entry of selected.keys()) {
+                    if (entry === key || entry.startsWith(prefix)) selected.delete(entry);
                 }
             }
 
             function promptLine(label, text, className = "") {
-                const line = document.createElement("div");
+                const line = div(className);
                 const heading = document.createElement("b");
                 heading.textContent = label;
-                line.className = className;
                 line.append(heading, " " + (text || "(none)"));
                 return line;
             }
 
             function note(text) {
-                const line = document.createElement("div");
-                line.className = "ts-prefix-note";
+                const line = div("ts-prefix-note");
                 line.textContent = text;
                 preview.append(line);
             }
@@ -389,16 +382,15 @@ app.registerExtension({
                 preview.replaceChildren(promptLine("+Prompt:", positive), promptLine("-Prompt:", negative, "neg"));
                 const links = ["+Prompt", "-Prompt"].filter(connected);
                 if (links.length) {
-                    note(links.some(name => prefixes[name] === null)
+                    note(links.some(name => linked[name] == null)
                         ? "Connected prompts appear after running."
                         : "Connected prompts from the last run.");
                 }
-                if (connected("seed") && linkedSeed === null) note("Connected seed available after running.");
-                if (connected("wildcard_index") && linkedIndex === null) note("Connected wildcard index available after running.");
+                if (connected("seed") && linked.seed == null) note("Connected seed available after running.");
+                if (connected("wildcard_index") && linked.wildcard_index == null) note("Connected wildcard index available after running.");
             }
 
             function invalidatePreview() {
-                previewRequest++;
                 previewController?.abort();
                 previewController = null;
                 previewKey = null;
@@ -408,11 +400,11 @@ app.registerExtension({
                 if (removed || configuring) return;
                 const payload = {
                     file: fileWidget.value || activeFile,
-                    selected_paths: selectionValue(),
+                    selected_paths: selection,
                     seed: currentSeed(),
                     wildcard_index: currentIndex(),
-                    positive_input: connected("+Prompt") ? prefixes["+Prompt"] || "" : "",
-                    negative_input: connected("-Prompt") ? prefixes["-Prompt"] || "" : "",
+                    positive_input: connected("+Prompt") ? linked["+Prompt"] || "" : "",
+                    negative_input: connected("-Prompt") ? linked["-Prompt"] || "" : "",
                 };
                 observedSeed = payload.seed;
                 observedIndex = payload.wildcard_index;
@@ -420,11 +412,9 @@ app.registerExtension({
                 const unchanged = key === previewKey;
                 if (unchanged && !refresh) return;
 
+                invalidatePreview();
                 previewKey = key;
-                const request = ++previewRequest;
-                previewController?.abort();
-                previewController = null;
-                if (!selectedSet.size && !payload.positive_input && !payload.negative_input) {
+                if (!selected.size && !payload.positive_input && !payload.negative_input) {
                     showPrompt("", "");
                     return;
                 }
@@ -443,8 +433,8 @@ app.registerExtension({
                     });
                     if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`);
                     const data = await response.json();
-                    if (removed || request !== previewRequest) return;
-                    if (payload.seed !== currentSeed() || payload.wildcard_index !== currentIndex() || payload.selected_paths !== selectionValue() || payload.file !== (fileWidget.value || activeFile)) {
+                    if (removed || controller.signal.aborted) return;
+                    if (payload.seed !== currentSeed() || payload.wildcard_index !== currentIndex() || payload.selected_paths !== selection || payload.file !== (fileWidget.value || activeFile)) {
                         requestPreview();
                         return;
                     }
@@ -453,25 +443,23 @@ app.registerExtension({
                     }
                     showPrompt(data.positive, data.negative);
                 } catch (error) {
-                    if (removed || request !== previewRequest || error.name === "AbortError") return;
+                    if (removed || controller.signal.aborted || error.name === "AbortError") return;
                     preview.replaceChildren();
                     note(`Could not resolve preview: ${error.message}`);
                 } finally {
-                    if (request === previewRequest) previewController = null;
+                    if (previewController === controller) previewController = null;
                 }
             }
 
             function renderBranch(map, parent, mount) {
                 if (!map || typeof map !== "object") return;
-                const branch = document.createElement("div");
-                branch.className = "ts-branch";
+                const branch = div("ts-branch");
                 mount.appendChild(branch);
                 for (const [key, entry] of Object.entries(map)) {
                     const path = [...parent, key];
-                    const pKey = pathKey(path);
-                    const active = selectedSet.has(pKey);
-                    const pill = document.createElement("div");
-                    pill.className = active ? "ts-pill active" : "ts-pill";
+                    const pKey = JSON.stringify(path);
+                    const active = selected.has(pKey);
+                    const pill = div(active ? "ts-pill active" : "ts-pill");
                     pill.textContent = key;
                     if (entry?.indexible === true) {
                         const marker = document.createElement("i");
@@ -480,32 +468,31 @@ app.registerExtension({
                         marker.title = "Indexible Wildcard";
                         pill.appendChild(marker);
                     }
-                    pill.addEventListener("click", event => {
-                        event.stopPropagation();
-                        if (selectedSet.has(pKey)) removeDescendants(path);
-                        else selectedSet.add(pKey);
-                        syncSelection();
-                        renderTree();
-                        requestPreview();
-                    });
                     branch.appendChild(pill);
-                    if (active && entry?.children && Object.keys(entry.children).length) {
-                        const children = document.createElement("div");
-                        children.className = "ts-children";
-                        branch.appendChild(children);
+                    let children;
+                    function expand() {
+                        if (!entry?.children || !Object.keys(entry.children).length) return;
+                        children = div("ts-children");
+                        pill.after(children);
                         renderBranch(entry.children, path, children);
                     }
+                    if (active) expand();
+                    pill.addEventListener("click", event => {
+                        event.stopPropagation();
+                        if (selected.has(pKey)) {
+                            removeDescendants(pKey);
+                            children?.remove();
+                            children = null;
+                        } else {
+                            selected.set(pKey, path);
+                            expand();
+                        }
+                        pill.classList.toggle("active", selected.has(pKey));
+                        syncSelection();
+                        updateIndexVisibility();
+                        requestPreview();
+                    });
                 }
-            }
-
-            function renderTree() {
-                updateIndexVisibility();
-                const scrollTop = treeHost.scrollTop;
-                treeHost.replaceChildren();
-                if (Object.keys(treeData).length) renderBranch(treeData, [], treeHost);
-                else treeHost.textContent = "No styles found in this JSON file.";
-                treeHost.scrollTop = scrollTop;
-                node.setDirtyCanvas?.(true, true);
             }
 
             async function loadData() {
@@ -518,7 +505,11 @@ app.registerExtension({
                     if (removed || request !== loadRequest) return;
                     if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Expected a JSON object.");
                     treeData = data;
-                    renderTree();
+                    updateIndexVisibility();
+                    treeHost.replaceChildren();
+                    if (Object.keys(data).length) renderBranch(data, [], treeHost);
+                    else treeHost.textContent = "No styles found in this JSON file.";
+                    node.setDirtyCanvas?.(true, true);
                 } catch (error) {
                     if (removed || request !== loadRequest) return;
                     treeData = {};
@@ -553,7 +544,7 @@ app.registerExtension({
                     fileWidget.value = next;
                     treeData = {};
                     updateIndexVisibility();
-                    selectedSet.clear();
+                    selected.clear();
                     syncSelection();
                     invalidatePreview();
                     loadData();
@@ -562,52 +553,34 @@ app.registerExtension({
                 return r;
             };
 
-            if (seedWidget) {
-                const seedCallback = seedWidget.callback;
-                seedWidget.callback = function () {
-                    const r = seedCallback?.apply(this, arguments);
+            for (const control of [seedWidget, indexWidget]) {
+                if (!control) continue;
+                const callback = control.callback;
+                control.callback = function () {
+                    const result = callback?.apply(this, arguments);
                     queueMicrotask(() => requestPreview());
-                    return r;
-                };
-            }
-
-            if (indexWidget) {
-                const indexCallback = indexWidget.callback;
-                indexWidget.callback = function () {
-                    const r = indexCallback?.apply(this, arguments);
-                    queueMicrotask(() => requestPreview());
-                    return r;
+                    return result;
                 };
             }
             const connections = node.onConnectionsChange;
             node.onConnectionsChange = function (type, slot) {
                 const r = connections?.apply(this, arguments);
+                if (type !== 1) return r;
                 const name = node.inputs?.[slot]?.name;
-                if (type === 1 && Object.prototype.hasOwnProperty.call(prefixes, name)) {
-                    prefixes[name] = null;
-                    requestPreview();
-                } else if (type === 1 && name === "seed") {
-                    linkedSeed = null;
-                    requestPreview();
-                } else if (type === 1 && name === "wildcard_index") {
-                    linkedIndex = null;
-                    updateIndexVisibility();
-                    requestPreview();
-                }
+                if (!Object.prototype.hasOwnProperty.call(linkFields, name)) return r;
+                delete linked[name];
+                if (name === "wildcard_index") updateIndexVisibility();
+                requestPreview();
                 return r;
             };
 
             const executed = node.onExecuted;
             node.onExecuted = function (message) {
                 const r = executed?.apply(this, arguments);
-                if (connected("+Prompt") && typeof message?.positive_input?.[0] === "string") {
-                    prefixes["+Prompt"] = message.positive_input[0];
+                for (const [name, field] of Object.entries(linkFields)) {
+                    const value = message?.[field]?.[0];
+                    if (connected(name) && typeof value === "string") linked[name] = value;
                 }
-                if (connected("-Prompt") && typeof message?.negative_input?.[0] === "string") {
-                    prefixes["-Prompt"] = message.negative_input[0];
-                }
-                if (connected("seed") && typeof message?.seed?.[0] === "string") linkedSeed = message.seed[0];
-                if (connected("wildcard_index") && typeof message?.wildcard_index?.[0] === "string") linkedIndex = message.wildcard_index[0];
                 // Refresh current UI state, including files edited since the last preview.
                 requestPreview(true);
                 return r;
@@ -623,9 +596,7 @@ app.registerExtension({
                     const saved = info?.widgets_values?.[node.widgets.indexOf(hiddenWidget)];
                     restoreSelection(typeof saved === "string" ? saved : hiddenWidget.value);
                     activeFile = fileWidget.value || "example.json";
-                    prefixes = {"+Prompt":null,"-Prompt":null};
-                    linkedSeed = null;
-                    linkedIndex = null;
+                    linked = {};
                     enforceRandomSeed();
                     if (indexWidget && (indexWidget.value == null || !Number.isFinite(Number(indexWidget.value)))) indexWidget.value = -1;
                     treeData = {};

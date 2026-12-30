@@ -4,9 +4,9 @@ import json
 import os
 import re
 import tempfile
+from pathlib import Path
 
 from .wildcards import REFERENCE_OR_ESCAPE
-from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 STYLES_DIR = BASE_DIR / "Styles"
@@ -33,7 +33,7 @@ def auto_label(text: str, group: bool) -> str:
     if group:
         label = text.rstrip(":").strip()
     else:
-        tags = [tag.strip() for tag in text.split(",") if tag.strip()]
+        tags = [tag for tag in map(str.strip, text.split(",")) if tag]
         label = next((tag for tag in tags if tag.casefold() not in GENERIC_TAGS),
                      tags[0] if tags else text)
         label = re.sub(r"\s*\\?\(.*$", "", label).strip() or label
@@ -45,19 +45,15 @@ def normalize_parentheses(tags: str) -> str:
 
 
 def entry_fields(row: dict) -> tuple[str, str, str]:
-    if "name" in row:
-        fields = (row.get("name", ""), row.get("positive", ""), row.get("negative", ""))
-        if not all(isinstance(field, str) for field in fields):
-            raise ValueError("Tree entry fields must be text.")
-        name, positive, negative = fields
-        return name.strip(), positive.strip(), negative.strip()
-
-    text, label, negative, mode = (
-        row.get("text", ""), row.get("label", ""), row.get("negative", ""), row.get("mode", "auto")
-    )
-    if not all(isinstance(field, str) for field in (text, label, negative, mode)):
+    modern = "name" in row
+    keys = ("name", "positive", "negative") if modern else ("text", "label", "negative")
+    fields = [row.get(key, "") for key in keys]
+    mode = "auto" if modern else row.get("mode", "auto")
+    if not all(isinstance(field, str) for field in (*fields, mode)):
         raise ValueError("Tree entry fields must be text.")
-    text, label, negative = text.strip(), label.strip(), negative.strip()
+    text, label, negative = map(str.strip, fields)
+    if modern:
+        return text, label, negative
     if not text:
         return label, "", negative
     group = is_group(text, mode)
@@ -99,11 +95,8 @@ def safe_filename(value: str) -> str:
     name = value.strip()
     if not name:
         raise ValueError("Enter a JSON filename.")
-    if not name.lower().endswith(".json"):
-        name += ".json"
-    else:
-        name = name[:-5] + ".json"
-    stem = name[:-5]
+    stem = name[:-5] if name.lower().endswith(".json") else name
+    name = stem + ".json"
     if (not stem or stem in {".", ".."} or stem.endswith((".", " "))
             or INVALID_FILENAME.search(name)
             or stem.split(".")[0].upper() in WINDOWS_DEVICES

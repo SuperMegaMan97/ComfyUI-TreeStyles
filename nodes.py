@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .json_creator import BASE_DIR, STYLES_DIR, TreeStylesCreator
-from .wildcards import WildcardParser, has_wildcards, split_prompt, wildcard_snapshot
+from .wildcards import WildcardParser, has_wildcards, read_versioned, split_prompt, wildcard_snapshot
 
 MAX_SEED = (1 << 53) - 1
 
@@ -48,7 +48,7 @@ def load_tree(filename: str, *, strict: bool = False, include_legacy: bool = Tru
         if strict:
             raise FileNotFoundError(filename)
         return {}
-    data = _decode_tree(path.read_bytes())
+    data = _decode_tree(read_versioned(path))
     if not isinstance(data, dict):
         if strict:
             raise ValueError("Expected a JSON object.")
@@ -57,7 +57,7 @@ def load_tree(filename: str, *, strict: bool = False, include_legacy: bool = Tru
 
 
 def _split_tags(text: str) -> list[str]:
-    return [t.strip() for t in split_prompt(text) if t.strip()]
+    return [tag for tag in map(str.strip, split_prompt(text)) if tag]
 
 
 def _clean_prefix(text: str) -> str:
@@ -74,28 +74,27 @@ def _selected_tags(tree, selected_paths):
 
     # A selected descendant implicitly includes its ancestors. Traverse the
     # JSON in display order instead of processing the order of mouse clicks.
-    selected = set()
+    selected = {}
     for path in paths:
-        if not isinstance(path, list) or not all(isinstance(key, str) for key in path):
-            continue
-        for i in range(1, len(path) + 1):
-            selected.add(tuple(path[:i]))
+        if isinstance(path, list) and all(isinstance(key, str) for key in path):
+            branch = selected
+            for key in path:
+                branch = branch.setdefault(key, {})
 
     positive, negative = [], []
 
-    def visit(branch, parent=()):
-        if not isinstance(branch, dict):
+    def visit(branch, choices):
+        if not choices or not isinstance(branch, dict):
             return
         for key, node in branch.items():
-            path = (*parent, key)
-            if path not in selected or not isinstance(node, dict):
+            if key not in choices or not isinstance(node, dict):
                 continue
             indexed = node.get("indexible") is True
-            positive.extend((tag, indexed) for tag in _split_tags(str(node.get("positive", ""))))
-            negative.extend((tag, indexed) for tag in _split_tags(str(node.get("negative", ""))))
-            visit(node.get("children", {}), path)
+            for field, tags in (("positive", positive), ("negative", negative)):
+                tags.extend((tag, indexed) for tag in _split_tags(str(node.get(field, ""))))
+            visit(node.get("children"), choices[key])
 
-    visit(tree)
+    visit(tree, selected)
     return positive, negative
 
 
@@ -168,7 +167,7 @@ class TreeStyles:
         # ComfyUI fingerprints the input values and upstream dependencies.
         # Include file contents so edits invalidate otherwise identical runs.
         path = _resolve_style_path(style_file)
-        digest = hashlib.sha256(path.read_bytes() if path else b"")
+        digest = hashlib.sha256(read_versioned(path) if path else b"")
         for name, content in wildcard_snapshot():
             digest.update(name.encode("utf-8") + b"\0" + hashlib.sha256(content).digest())
         return digest.hexdigest()
@@ -180,10 +179,11 @@ class TreeStyles:
 
     def generate(self, style_file: str, selected_paths: str = "[]", seed: int = 0, wildcard_index: int = -1, **prefixes):
         # An unconnected or null upstream value contributes no prompt text.
-        positive_input = prefixes.get("+Prompt")
-        negative_input = prefixes.get("-Prompt")
-        positive_input = "" if positive_input is None else str(positive_input)
-        negative_input = "" if negative_input is None else str(negative_input)
+        def prefix(name):
+            value = prefixes.get(name)
+            return "" if value is None else str(value)
+
+        positive_input, negative_input = prefix("+Prompt"), prefix("-Prompt")
         positive, negative, pos_prefix, neg_prefix = resolve_prompt(
             load_tree(style_file), selected_paths, seed, positive_input, negative_input, wildcard_index,
         )

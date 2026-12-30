@@ -56,12 +56,23 @@ def wildcard_files():
                   if p.suffix.lower() == ".toml" and p.is_file() and p.resolve().parent == root)
 
 
+@lru_cache(maxsize=128)
+def _read_version(path, version):
+    return path.read_bytes()
+
+
+def read_versioned(path):
+    """Recheck metadata each time, including identity for atomic replacements."""
+    st = path.stat()
+    return _read_version(path, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+
+
 def wildcard_snapshot():
-    """Read each TOML once per snapshot; deleted/unreadable files are ignored."""
+    """Rescan names so newly created and deleted pools take effect."""
     files = []
     for path in wildcard_files():
         try:
-            files.append((path.name, path.read_bytes()))
+            files.append((path.name, read_versioned(path)))
         except OSError as exc:
             LOGGER.warning("Tree Styles: skipping wildcard file %s (%s)", path.name, exc)
     return tuple(files)
@@ -106,14 +117,17 @@ def _index_pools(files):
 class WildcardParser:
     def __init__(self, rng=None):
         self.rng = rng if rng is not None else random.Random()
-        self.pools, self.tables = _index_pools(wildcard_snapshot())
+        self._pools = None
         self.budget = 10000
 
     def _pool(self, name):
+        if self._pools is None:
+            self._pools = _index_pools(wildcard_snapshot())
+        pools, tables = self._pools
         key = name.strip().casefold()
         # Keep existing array aliases authoritative; a table alias is used when
         # no array previously owned that name.
-        matches = self.pools.get(key, ()) or self.tables.get(key, ())
+        matches = pools.get(key, ()) or tables.get(key, ())
         return matches[0] if len(matches) == 1 else None
 
     def _draw(self, pool, index, name):
