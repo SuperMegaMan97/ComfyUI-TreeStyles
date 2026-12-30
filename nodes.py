@@ -152,7 +152,7 @@ class TreeStyles:
         return {
             "required": {
                 "style_file": (files, {"default": default_file}),
-                "selected_paths": ("STRING", {"default": "[]", "multiline": False}),
+                "selected_paths": ("STRING", {"default": "[]", "multiline": False, "socketless": True}),
             },
             "optional": {
                 "+Prompt": ("STRING", {"forceInput": True, "default": ""}),

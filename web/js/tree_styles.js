@@ -123,6 +123,14 @@ const PREVIEW_PROPERTY = "treeStylesPreviewRatio";
 const MAX_SEED = Number.MAX_SAFE_INTEGER;
 const clampRatio = value => Math.max(0.10, Math.min(0.50, Number.isFinite(value) ? value : 0.25));
 
+// Selection is serialized by the widget. Older workflows may still carry
+// its obsolete socket. Use LiteGraph's API so later link indices follow it.
+function removeSelectionSocket(node) {
+    for (let i = (node.inputs?.length ?? 0) - 1; i >= 0; --i) {
+        if (node.inputs[i].name === "selected_paths") node.removeInput(i);
+    }
+}
+
 app.registerExtension({
     name: "TreeStyles.ClickableTree",
 
@@ -133,6 +141,7 @@ app.registerExtension({
         nodeType.prototype.onNodeCreated = function () {
             const result = onNodeCreated?.apply(this, arguments);
             const node = this;
+            removeSelectionSocket(node);
             const fileWidget = node.widgets?.find(w => w.name === "style_file");
             const hiddenWidget = node.widgets?.find(w => w.name === "selected_paths");
             const seedWidget = node.widgets?.find(w => w.name === "seed");
@@ -609,6 +618,8 @@ app.registerExtension({
                 configuring = true;
                 try {
                     configure?.apply(this, arguments);
+                    // Wait until LiteGraph has restored the graph's links.
+                    queueMicrotask(() => removeSelectionSocket(node));
                     const saved = info?.widgets_values?.[node.widgets.indexOf(hiddenWidget)];
                     restoreSelection(typeof saved === "string" ? saved : hiddenWidget.value);
                     activeFile = fileWidget.value || "example.json";
