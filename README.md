@@ -1,3 +1,8 @@
+<div align="right">
+  <a href="https://ko-fi.com/supermegaman">
+    <img src="https://img.shields.io/badge/Ko--fi-F16061?style=flat&logo=ko-fi&logoColor=white" alt="Ko-fi" height="24" />
+  </a>
+</div>
 <p align="center">
   <img src="https://raw.githubusercontent.com/SuperMegaMan97/ComfyUI-TreeStyles/main/icon.webp" alt="ComfyUI-TreeStyles icon" width="256" />
 </p>
